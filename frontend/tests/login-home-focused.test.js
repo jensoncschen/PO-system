@@ -77,6 +77,52 @@ test('Google login requests the same width as LINE across mobile and resized scr
   }
 })
 
+test('Google login restores the current button width after a pending resize and denied or unavailable authorization', async () => {
+  const previous = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]))
+  Object.assign(process.env, env)
+  const server = await createServer({ mode: 'production', server: { host: '127.0.0.1', port: 0 }, logLevel: 'silent' })
+  const browser = await chromium.launch({ executablePath: browserPath, headless: true })
+  try {
+    await server.listen()
+    for (const status of [403, 503]) {
+      const page = await browser.newPage({ viewport: { width: 800, height: 844 } })
+      let release
+      const gate = new Promise(resolve => { release = resolve })
+      await page.route('https://accounts.google.com/gsi/client', route => route.fulfill({ contentType: 'application/javascript', body: `window.google={accounts:{id:{initialize:o=>window.syntheticGoogle=o.callback,renderButton(el,options){window.requestedGoogleWidth=options.width;el.innerHTML='<button>使用 Google 登入</button>';el.firstChild.style.width=options.width+'px';el.firstChild.onclick=()=>window.syntheticGoogle({credential:'synthetic-token'})},disableAutoSelect(){}}}}` }))
+      await page.route('https://api.invalid/**', async route => {
+        if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors })
+        assert.equal(new URL(route.request().url()).pathname, '/api/session')
+        await gate
+        return route.fulfill({ status, headers: cors, json: { error: 'synthetic' } }).catch(() => {})
+      })
+      try {
+        await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`)
+        await page.getByRole('button', { name: '使用 Google 登入' }).waitFor()
+        assert.equal(await page.evaluate(() => window.requestedGoogleWidth), '320')
+        await page.getByRole('button', { name: '使用 Google 登入' }).click()
+        await page.getByRole('status').filter({ hasText: '正在確認 Google 帳號權限，請稍候。' }).waitFor()
+        await page.setViewportSize({ width: 280, height: 844 })
+        assert.equal(await page.getByRole('button', { name: '使用 Google 登入' }).isVisible(), false)
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+        assert.equal(await page.evaluate(() => window.requestedGoogleWidth), '320')
+        release()
+        await page.getByRole('alert').waitFor()
+        await page.getByRole('button', { name: '使用 Google 登入' }).waitFor()
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+        const sizes = await page.evaluate(() => ({ requested: window.requestedGoogleWidth, google: document.querySelector('[aria-label="使用 Google 登入"] button').getBoundingClientRect().width, line: document.querySelector('.line-login').getBoundingClientRect().width, scroll: document.documentElement.scrollWidth, viewport: window.innerWidth }))
+        assert.equal(sizes.requested, String(Math.floor(sizes.line)), JSON.stringify(sizes))
+        assert.ok(Math.abs(sizes.google - sizes.line) < 1, JSON.stringify(sizes))
+        assert.ok(sizes.scroll <= sizes.viewport, JSON.stringify(sizes))
+        assert.equal(await page.getByRole('button', { name: '使用 LINE 登入' }).isEnabled(), true)
+        assert.equal(await page.getByRole('navigation', { name: '功能' }).count(), 0)
+      } finally { release(); await page.close() }
+    }
+  } finally {
+    await browser.close(); await server.close()
+    for (const name of Object.keys(env)) { if (previous[name] === undefined) delete process.env[name]; else process.env[name] = previous[name] }
+  }
+})
+
 test('legacy admin can retry after Google button rendering fails', async () => {
   const previous = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]))
   Object.assign(process.env, env)

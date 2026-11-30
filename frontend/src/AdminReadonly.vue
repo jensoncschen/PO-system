@@ -254,7 +254,10 @@ async function prepareSignIn() {
           if (current === generation) { error.value = '登入服務暫時無法使用，請稍後再試。'; acceptCredential = true }
           return
         } finally {
-          if (current === generation) authorizing.value = false
+          if (current === generation) {
+            authorizing.value = false
+            nextTick(() => { if (current === generation) resizeGoogleButton() })
+          }
         }
       }
       session.generation++
