@@ -16,6 +16,7 @@ const sales = ref(null)
 const loading = ref(false)
 const ready = ref(false)
 const signedIn = ref(false)
+const authorizing = ref(false)
 const allowedSales = ref(false)
 const allowedAdmin = ref(false)
 const allowedDataSync = ref(false)
@@ -64,6 +65,7 @@ function loginPageHide() {
     loginPageHidden = true
     generation++
     acceptCredential = false
+    authorizing.value = false
     ready.value = false
     controller.abort()
     controller = new AbortController()
@@ -135,6 +137,7 @@ function clearSession() {
   verifiedAccountKey = null
   session.generation++
   signedIn.value = false
+  authorizing.value = false
   allowedSales.value = false
   allowedAdmin.value = false
   allowedDataSync.value = false
@@ -212,6 +215,8 @@ async function prepareSignIn() {
       if (current !== generation || !acceptCredential || typeof response?.credential !== 'string' || !response.credential || response.credential.length > 8192 || /\s/.test(response.credential)) return
       if (salesPreview) {
         acceptCredential = false
+        authorizing.value = true
+        error.value = ''
         try {
           const origin = entrance.value === 'sales' ? __ORDER_API_ORIGIN__ : apiOrigin
           if (!origin) throw new Error('unavailable')
@@ -248,6 +253,8 @@ async function prepareSignIn() {
         } catch {
           if (current === generation) { error.value = '登入服務暫時無法使用，請稍後再試。'; acceptCredential = true }
           return
+        } finally {
+          if (current === generation) authorizing.value = false
         }
       }
       session.generation++
@@ -289,17 +296,19 @@ onBeforeUnmount(() => {
 })
 
 function openLine() {
+  if (authorizing.value) return
   const warnings = []
   if (savedDraft) warnings.push('未送草稿暫存在此頁，離開後將清除。')
   if (orderWarning.value) warnings.push('訂單結果無法確認，原訂單可能已成立；請先確認。')
   if (warnings.length && !globalThis.confirm(warnings.join('\n'))) return
-  location.assign('/line')
+  location.assign('/line?lineLogin=1')
 }
 function switchEntrance(value) {
   generation++
   controller.abort()
   controller = new AbortController()
   acceptCredential = false
+  authorizing.value = false
   ready.value = false
   entrance.value = value
   error.value = ''
@@ -733,10 +742,11 @@ async function exportOrders() {
 </script>
 
 <template>
-  <LoginHome v-if="salesPreview && !signedIn" :admin-mode="entrance === 'admin'" :message="[orderWarning, error].filter(Boolean).join(' ')" @line="openLine" @admin="switchEntrance('admin')" @back="switchEntrance('sales')">
+  <LoginHome v-if="salesPreview && !signedIn" :admin-mode="entrance === 'admin'" :line-disabled="authorizing" :message="[orderWarning, error].filter(Boolean).join(' ')" @line="openLine" @admin="switchEntrance('admin')" @back="switchEntrance('sales')">
     <template #google>
-      <div v-if="configured" ref="gisButton" aria-label="使用 Google 登入"></div>
+      <div v-if="configured" v-show="!authorizing" ref="gisButton" aria-label="使用 Google 登入"></div>
       <p v-else class="empty">登入或服務尚未設定，請洽管理者。</p>
+      <p v-if="authorizing" role="status">正在確認 Google 帳號權限，請稍候。</p>
     </template>
   </LoginHome>
   <div v-else class="shell">

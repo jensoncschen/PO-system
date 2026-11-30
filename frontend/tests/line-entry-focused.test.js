@@ -6,6 +6,48 @@ import { initializeLine } from '../src/line-session.js'
 
 const browserPath = process.env.BROWSER_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
 
+test('one homepage LINE click starts login and the authorized return enters sales without a second click', async () => {
+  const env = { PO_LINE_LIFF_ID: '1234567890-Abcd1234', PO_ORDER_API_ORIGIN: 'https://line-api.invalid', PO_ADMIN_API_ORIGIN: 'https://line-api.invalid', PO_GOOGLE_CLIENT_ID: 'synthetic.apps.googleusercontent.com' }
+  const previous = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]))
+  Object.assign(process.env, env)
+  const server = await createServer({ mode: 'production', server: { host: '127.0.0.1', port: 0 }, logLevel: 'silent' })
+  const browser = await chromium.launch({ executablePath: browserPath, headless: true })
+  try {
+    await server.listen()
+    const base = `http://127.0.0.1:${server.httpServer.address().port}`
+    const page = await browser.newPage()
+    page.setDefaultTimeout(3000)
+    const logins = []
+    await page.exposeFunction('syntheticLineLogin', options => { logins.push(options) })
+    await page.route('https://accounts.google.com/gsi/client', route => route.fulfill({ contentType: 'application/javascript', body: 'window.google={accounts:{id:{initialize(){},renderButton(){},disableAutoSelect(){}}}}' }))
+    await page.route('https://static.line-scdn.net/**', route => route.fulfill({ contentType: 'application/javascript', body: `window.liff={init:async()=>{},isInClient:()=>false,isLoggedIn:()=>location.search.includes('syntheticReturn=1'),getIDToken:()=>'synthetic-line-token',logout(){},login(options){window.syntheticLineLogin(options).then(()=>location.assign(options.redirectUri+'?syntheticReturn=1'))}}` }))
+    let catalogCalls = 0
+    await page.route('https://line-api.invalid/**', route => {
+      const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type', 'access-control-allow-methods': 'GET, POST, OPTIONS' }
+      if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers })
+      assert.equal(new URL(route.request().url()).pathname, '/api/catalog')
+      assert.equal(route.request().headers().authorization, 'LINE synthetic-line-token')
+      catalogCalls++
+      return route.fulfill({ headers, json: { boundPersonIds: ['001'], products: [], salespeople: [{ id: '001', name: '測試業務' }], customers: [] } })
+    })
+    await page.goto(base)
+    await page.getByRole('button', { name: '使用 LINE 登入' }).click()
+    await page.getByRole('navigation', { name: '下單步驟' }).waitFor({ state: 'visible' })
+    assert.deepEqual(logins, [{ redirectUri: base + '/line' }])
+    assert.equal(catalogCalls, 1)
+    assert.equal(await page.getByRole('button', { name: '訂單管理' }).count(), 0)
+    await page.getByRole('button', { name: '登出' }).click()
+    await page.getByRole('heading', { name: 'PO 訂單系統' }).waitFor()
+    assert.equal(await page.getByRole('button', { name: '使用 LINE 登入' }).isEnabled(), true)
+    assert.equal(logins.length, 1)
+    assert.equal(await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }).includes('synthetic-line-token')), false)
+    await page.close()
+  } finally {
+    await browser.close(); await server.close()
+    for (const name of Object.keys(env)) { if (previous[name] === undefined) delete process.env[name]; else process.env[name] = previous[name] }
+  }
+})
+
 test('pending synthetic LINE initialization leaves path, query and fragment unchanged', async () => {
   const names = ['PO_LINE_LIFF_ID', 'PO_ORDER_API_ORIGIN']
   const previous = Object.fromEntries(names.map(name => [name, process.env[name]]))
@@ -27,7 +69,7 @@ test('pending synthetic LINE initialization leaves path, query and fragment unch
       otherExternalRequests++
       return route.abort()
     })
-    for (const path of ['/line?liff.state=%2Fnext%3Fx%3D1#synthetic', '/line/secondary?test=1#synthetic']) {
+    for (const path of ['/line?liff.state=%2Fnext%3Fx%3D1#synthetic', '/line?lineLogin=1&liff.state=%2Fnext%3Fx%3D1#synthetic', '/line/secondary?test=1#synthetic']) {
       await page.goto(base + path)
       await page.waitForFunction(() => window.syntheticInitStarted === true)
       assert.equal(page.url(), base + path)
@@ -37,6 +79,60 @@ test('pending synthetic LINE initialization leaves path, query and fragment unch
   } finally {
     await browser.close(); await server.close()
     for (const name of names) { if (previous[name] === undefined) delete process.env[name]; else process.env[name] = previous[name] }
+  }
+})
+
+test('LINE consumes the explicit intent after init and avoids cancellation, in-client and login-failure loops', async () => {
+  const env = { PO_LINE_LIFF_ID: '1234567890-Abcd1234', PO_ORDER_API_ORIGIN: 'https://line-api.invalid' }
+  const previous = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]))
+  Object.assign(process.env, env)
+  const server = await createServer({ mode: 'production', server: { host: '127.0.0.1', port: 0 }, logLevel: 'silent' })
+  const browser = await chromium.launch({ executablePath: browserPath, headless: true })
+  try {
+    await server.listen()
+    const base = `http://127.0.0.1:${server.httpServer.address().port}`
+    for (const outcome of ['cancel', 'in_client', 'login_failure']) {
+      const page = await browser.newPage()
+      page.setDefaultTimeout(3000)
+      const logins = []
+      await page.exposeFunction('syntheticLineLogin', options => { logins.push(options) })
+      await page.route('https://static.line-scdn.net/**', route => route.fulfill({ contentType: 'application/javascript', body: `window.liff={init:()=>new Promise(resolve=>{window.finishSyntheticInit=resolve}),isInClient:()=>${outcome === 'in_client'},isLoggedIn:()=>false,login(options){window.syntheticLineLogin(options);${outcome === 'login_failure' ? "throw Error('synthetic failure')" : ''}}}` }))
+      let catalogCalls = 0
+      await page.route('https://line-api.invalid/**', route => { catalogCalls++; return route.abort() })
+      const path = '/line?lineLogin=1&liff.state=%2Fnext%3Fx%3D1#synthetic'
+      await page.goto(base + path)
+      await page.waitForFunction(() => typeof window.finishSyntheticInit === 'function')
+      assert.equal(page.url(), base + path)
+      assert.equal(logins.length, 0)
+      await page.evaluate(() => window.finishSyntheticInit())
+      const message = outcome === 'in_client' ? 'LINE 登入無法確認，請從 LINE 重新開啟此頁。'
+        : outcome === 'login_failure' ? 'LINE 登入無法使用，請稍後重新開啟此頁。' : '正在前往 LINE 登入，請稍候。'
+      await page.getByText(message).waitFor()
+      assert.equal(page.url(), base + '/line?liff.state=%2Fnext%3Fx%3D1#synthetic')
+      assert.equal(logins.length, outcome === 'in_client' ? 0 : 1)
+      if (outcome === 'cancel') {
+        assert.deepEqual(logins, [{ redirectUri: base + '/line' }])
+        assert.equal(await page.getByRole('button', { name: '使用 LINE 登入' }).isDisabled(), true)
+        await page.evaluate(() => {
+          window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+          window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+        })
+        await page.waitForFunction(() => !document.querySelector('.line-login').disabled, null, { timeout: 3000 })
+        assert.equal(logins.length, 1)
+        await page.goto(base + '/line?error=access_denied')
+      } else await page.reload()
+      await page.waitForFunction(() => typeof window.finishSyntheticInit === 'function')
+      await page.evaluate(() => window.finishSyntheticInit())
+      if (outcome === 'in_client') await page.getByText('LINE 登入無法確認，請從 LINE 重新開啟此頁。').waitFor()
+      else await page.waitForFunction(() => !document.querySelector('.line-login').disabled)
+      assert.equal(logins.length, outcome === 'in_client' ? 0 : 1)
+      assert.equal(catalogCalls, 0)
+      assert.equal(await page.getByRole('navigation', { name: '下單步驟' }).count(), 0)
+      await page.close()
+    }
+  } finally {
+    await browser.close(); await server.close()
+    for (const name of Object.keys(env)) { if (previous[name] === undefined) delete process.env[name]; else process.env[name] = previous[name] }
   }
 })
 
