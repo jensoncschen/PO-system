@@ -30,6 +30,7 @@ const loginMessage = computed(() => {
   const notice = orderUncertain.value ? '送單結果不明，訂單可能已成立；重新送單可能產生重複訂單，請先確認。 ' : ''
   const messages = {
     loading: '正在準備 LINE 登入，請稍候。',
+    redirecting: '正在前往 LINE 登入，請稍候。',
     unconfigured: 'LINE 登入尚未設定，請聯絡管理員。',
     line_unbound: '此 LINE 帳號尚未開通，請聯絡管理員。',
     forbidden: '此 LINE 帳號沒有業務權限，請聯絡管理員。',
@@ -42,24 +43,41 @@ const loginMessage = computed(() => {
 
 onMounted(async () => {
   window.addEventListener('pagehide', discardRetainedDraft)
+  window.addEventListener('pageshow', restoreLoginPage)
+  const loginRequested = new URLSearchParams(location.search).get('lineLogin') === '1'
   try {
     const result = await initializeLine(__LINE_LIFF_ID__, __ORDER_API_ORIGIN__)
+    // Consume only our explicit intent after LIFF has finished processing its URL.
+    // The login redirect returns to clean /line, so cancellation cannot retry it.
+    if (loginRequested) {
+      const url = new URL(location.href)
+      url.searchParams.delete('lineLogin')
+      history.replaceState(history.state, '', url)
+    }
     sdk = result.sdk || null
     inClient = result.inClient === true
     if (result.status === 'ready') {
       session.generation++
       session.token = result.token
       state.value = 'checking'
-    } else state.value = result.status
+    } else {
+      state.value = result.status
+      if (loginRequested) signIn()
+    }
   } catch { state.value = 'unavailable' }
 })
-onBeforeUnmount(() => { window.removeEventListener('pagehide', discardRetainedDraft); discardRetainedDraft() })
+onBeforeUnmount(() => { window.removeEventListener('pagehide', discardRetainedDraft); window.removeEventListener('pageshow', restoreLoginPage); discardRetainedDraft() })
+
+function restoreLoginPage(event) {
+  if (event.persisted && state.value === 'redirecting') state.value = 'login_required'
+}
 
 function signIn() {
   if (!sdk || inClient || !['login_required', 'expired'].includes(state.value)) return
   if (!confirmPageLeave()) return
   try {
     if (state.value === 'expired' && sdk.isLoggedIn()) sdk.logout()
+    state.value = 'redirecting'
     sdk.login({ redirectUri: location.origin + '/line' })
   }
   catch { state.value = 'unavailable' }
