@@ -1,0 +1,24 @@
+{
+  "name": "po-v1-fixture-pwa",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --mode fixture --host 127.0.0.1",
+    "build": "vite build",
+    "build:fixture": "vite build --mode fixture",
+    "preview": "vite preview --host 127.0.0.1",
+    "test:ui": "node --test tests/ui.test.js",
+    "test:admin": "node --test tests/admin.test.js",
+    "test:sales": "node --test tests/sales.test.js"
+  },
+  "dependencies": {
+    "quasar": "^2.18.0",
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.0",
+    "playwright-core": "^1.64.1",
+    "vite": "^5.4.0"
+  }
+}
